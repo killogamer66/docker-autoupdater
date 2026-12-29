@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Docker Updater: aktualisiert einen Docker-Compose-Stack.
+set -uo pipefail
+
+export HOME="${HOME:-/root}"
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export LC_ALL=C.UTF-8   # sonst fehlen Umlaute in der Proxmox-Konsole
+
+TITLE="Docker Updater"
+DEFAULT_PATH="/opt"
+INSTALL_FILE="/usr/local/bin/update-software"
+CRON_FILE="/etc/cron.d/update-software"
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/docker-compose-update.conf"
+if [[ $EUID -eq 0 ]]; then
+    LOG_DIR="/var/log/docker-update"
+else
+    LOG_DIR="$HOME/.local/state/docker-update"
+fi
+KEEP_LOGS=10
+BACKUP_IMAGE="docker-updater-alt"   # hier liegt je Container das vorherige Image
+HEALTH_TIMEOUT=120   # Sekunden, die ein Healthcheck höchstens brauchen darf
+
+AUTO=0
+UNINSTALL=0
+COMPOSE_PATH=""
+
+usage() {
+    cat <<EOF
+Aufruf: update-software [Optionen]
+
+  (ohne)         Update mit Menü
+  --auto         Update ohne Rückfragen, z. B. für Cron
+  --path ORDNER  Ordner mit der Compose-Datei
+  --uninstall    Dieses Tool entfernen (deine Container bleiben unberührt)
+  --help         Diese Hilfe
+EOF
+}
+
+die() { echo "Fehler: $1" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --auto) AUTO=1 ;;
+        --path) [[ -n "${2:-}" ]] || die "--path braucht einen Ordner"
+                COMPOSE_PATH="$2"; shift ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+remove_backups() {
+    docker image ls --format '{{.Repository}}:{{.Tag}}' "$BACKUP_IMAGE" 2>/dev/null |
+        while IFS= read -r img; do docker image rm "$img"; done
+}
+
+# ---------- Deinstallation ----------
+if (( UNINSTALL )); then
+    [[ $EUID -eq 0 ]] || die "Bitte als root bzw. mit sudo ausführen."
+    echo "Wird gelöscht:"
+    echo "  $INSTALL_FILE"
+    echo "  $CRON_FILE"
+    echo "  $CONFIG_FILE"
+    echo "  $LOG_DIR/ und /tmp/docker-update-*.log"
+    echo "  die Sicherungs-Images $BACKUP_IMAGE:* (falls vorhanden)"
+    echo "Container, Volumes und Compose-Dateien bleiben erhalten."
+    read -r -p "Fortfahren? [j/N] " answer
+    [[ "$answer" == [jJyY] ]] || { echo "Abgebrochen."; exit 0; }
+    rm -f -- "$INSTALL_FILE" "$CRON_FILE" "$CONFIG_FILE" /tmp/docker-update-*.log
+    rm -rf -- "$LOG_DIR"
+    if command -v docker >/dev/null; then remove_backups; fi
+    echo "Docker Updater wurde entfernt."
+    exit 0
+fi
+
+# ---------- Voraussetzungen ----------
+command -v docker >/dev/null || die "Docker ist nicht installiert."
+docker compose version >/dev/null 2>&1 || die "Das Docker-Compose-Plugin fehlt."
+docker info >/dev/null 2>&1 || die "Kein Zugriff auf Docker. Läuft der Dienst? Sonst mit root/sudo starten."
+if (( ! AUTO )); then
+    command -v dialog >/dev/null || die "dialog fehlt. Installieren mit: apt install dialog"
+fi
+
+umask 077
+mkdir -p "$LOG_DIR" "$(dirname "$CONFIG_FILE")" || die "Ordner konnten nicht angelegt werden."
+
+# Nie zwei Updates gleichzeitig (z. B. Cron und Menü)
+exec 9>"$LOG_DIR/.lock"
+flock -n 9 || die "Es läuft bereits ein Update."
+
+LOG_FILE="$LOG_DIR/$(date +%F_%H%M%S).log"
+: > "$LOG_FILE" || die "Log-Datei nicht beschreibbar: $LOG_FILE"
+find "$LOG_DIR" -maxdepth 1 -name '*.log' | sort -r | tail -n +$((KEEP_LOGS + 1)) |
+    while IFS= read -r old; do rm -f -- "$old"; done
+
+# ---------- Ausgabe ----------
+log() { echo "$1" >> "$LOG_FILE"; (( ! AUTO )) || echo "$1"; }
+
+ui() { dialog --backtitle "$TITLE" --yes-label "Ja" --no-label "Nein" --cancel-label "Abbrechen" "$@" 9>&-; }
+
+quit() { clear; exit 0; }
+
+fail() {
+    log "FEHLER: ${1//\\n/$'\n'}"
+    if (( ! AUTO )); then
+        ui --title "Fehler" --msgbox "${1//$'\n'/\\n}\n\nLog: $LOG_FILE" 16 76
+        clear
+    fi
+    echo "Fehler, siehe Log: $LOG_FILE" >&2
+    exit 1
+}
+
+# Zeigt die Ausgabe live an und schreibt sie ins Log, der Exit-Code bleibt erhalten
+run_step() {
+    local title="$1"; shift
+    log "=== $title ==="
+    if (( AUTO )); then
+        "$@" 2>&1 9>&- | tee -a "$LOG_FILE"
+    else
+        "$@" 2>&1 9>&- | tee -a "$LOG_FILE" | ui --title "$title" --progressbox 20 78
+    fi
+    return "${PIPESTATUS[0]}"
+}
+
+# ---------- Stack auswählen ----------
+if [[ -z "$COMPOSE_PATH" && -f "$CONFIG_FILE" ]]; then
+    COMPOSE_PATH=$(grep -m1 '^COMPOSE_PATH=' "$CONFIG_FILE" | cut -d= -f2-)
+fi
+
+if (( AUTO )); then
+    [[ -n "$COMPOSE_PATH" ]] || fail "Kein Pfad bekannt. Einmal ohne --auto starten oder --path angeben."
+else
+    COMPOSE_PATH=$(ui --title "Compose-Ordner" \
+        --inputbox "Welcher Stack soll aktualisiert werden?\nOrdner mit der Compose-Datei:" 10 60 \
+        "${COMPOSE_PATH:-$DEFAULT_PATH}" 3>&1 1>&2 2>&3) || quit
+fi
+
+COMPOSE_PATH="${COMPOSE_PATH/#\~/$HOME}"
+# Absoluter Pfad, damit er später auch aus Cron heraus stimmt
+COMPOSE_PATH=$(cd -- "$COMPOSE_PATH" 2>/dev/null && pwd) || fail "Der Ordner existiert nicht."
+cd -- "$COMPOSE_PATH" || fail "Kein Zugriff auf $COMPOSE_PATH"
+
+COMPOSE_FILE_NAME=""
+for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+    [[ -f "$f" ]] && { COMPOSE_FILE_NAME="$f"; break; }
+done
+[[ -n "$COMPOSE_FILE_NAME" ]] || fail "Keine Compose-Datei in: $COMPOSE_PATH"
+config_error=$(docker compose config -q 2>&1) || fail "Die Compose-Datei ist fehlerhaft:\n$config_error"
+
+(( AUTO )) || echo "COMPOSE_PATH=$COMPOSE_PATH" > "$CONFIG_FILE"
+log "Stack: $COMPOSE_PATH/$COMPOSE_FILE_NAME"
+
+# Gibt je Container aus: Name, Image, Image-ID, Status, Exit-Code, Health, Neustarts
+container_info() {
+    local ids
+    ids=$(docker compose ps -aq) || return 1
+    [[ -n "$ids" ]] || return 0
+    # shellcheck disable=SC2086
+    docker inspect -f '{{slice .Name 1}} {{.Config.Image}} {{.Image}} {{.State.Status}} {{.State.ExitCode}} {{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}} {{.RestartCount}}' $ids | sort
+}
+
+before=$(container_info) || fail "Der Container-Status ist nicht lesbar."
+
+# Einen absichtlich gestoppten Stack soll Cron nicht wieder starten
+if (( AUTO )) && ! grep -qE ' (running|restarting) ' <<< "$before"; then
+    log "Der Stack läuft nicht, es wird nichts gemacht."
+    exit 0
+fi
+
+if (( ! AUTO )); then
+    ui --title "Bestätigung" --yesno "Dieser Stack wird aktualisiert:\n$COMPOSE_PATH/$COMPOSE_FILE_NAME\n\nHast du ein aktuelles Backup? Jetzt starten?" 10 70 || quit
+fi
+
+# ---------- Update ----------
+log "Images vor dem Update:"
+log "$(awk '{print "  " $1 "  " $2 "  " $3}' <<< "$before")"
+
+# Docker kann alte Images beim Pull verwerfen. Darum vorher mit eigenem Tag festhalten.
+while read -r name _ id _; do
+    [[ -n "$name" ]] || continue
+    docker tag "$id" "$BACKUP_IMAGE:$name.tmp" >> "$LOG_FILE" 2>&1 ||
+        log "Hinweis: Das alte Image von $name konnte nicht gesichert werden."
+done <<< "$before"
+
+pull_ok=1
+run_step "Images herunterladen" docker compose pull || pull_ok=0
+
+# Sicherung nur ersetzen, wenn es wirklich ein neues Image gibt
+while read -r name image id _; do
+    [[ -n "$name" ]] || continue
+    docker image inspect "$BACKUP_IMAGE:$name.tmp" >/dev/null 2>&1 || continue
+    if [[ "$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)" != "$id" ]]; then
+        docker image rm "$BACKUP_IMAGE:$name" >/dev/null 2>&1
+        docker tag "$BACKUP_IMAGE:$name.tmp" "$BACKUP_IMAGE:$name"
+        log "Altes Image gesichert als $BACKUP_IMAGE:$name"
+    fi
+    docker image rm "$BACKUP_IMAGE:$name.tmp" >/dev/null 2>&1
+done <<< "$before"
+
+(( pull_ok )) || fail "Das Herunterladen ist fehlgeschlagen. Die Container wurden nicht verändert."
+run_step "Container aktualisieren" docker compose up -d || fail "Der Start der Container ist fehlgeschlagen."
+
+# ---------- Prüfen, ob alles läuft ----------
+problems=""
+check_containers() {
+    local start now first line name status code health restarts old deadline
+    start=$(container_info) || return 1
+    deadline=$((SECONDS + HEALTH_TIMEOUT))
+    first=1
+    while :; do
+        # Mindestens 10 Sekunden warten, damit Absturz-Schleifen auffallen
+        if (( first )); then sleep 10; first=0; else sleep 3; fi
+        now=$(container_info) || return 1
+        problems=""
+        local waiting=0
+        while read -r name _ _ status code health restarts; do
+            [[ -n "$name" ]] || continue
+            old=$(awk -v n="$name" '$1 == n {print $7}' <<< "$start")
+            line=""
+            if [[ "$status" == exited && "$code" == 0 ]]; then
+                continue   # einmaliger Job, normal beendet
+            elif [[ "$status" != running ]]; then
+                line="$name: $status (Exit-Code $code)"
+            elif (( restarts > ${old:-0} )); then
+                line="$name: startet immer wieder neu"
+            elif [[ "$health" == unhealthy ]]; then
+                line="$name: unhealthy"
+            elif [[ "$health" == starting ]]; then
+                waiting=1
+                line="$name: Healthcheck nach ${HEALTH_TIMEOUT}s noch nicht fertig"
+            fi
+            [[ -z "$line" ]] || problems+="$line"$'\n'
+        done <<< "$now"
+        [[ -n "$problems" ]] || return 0
+        (( waiting && SECONDS < deadline )) || return 1
+    done
+}
+
+(( AUTO )) || ui --title "Prüfung" --infobox "Prüfe, ob alle Container laufen ..." 5 50
+log "=== Prüfung ==="
+if ! check_containers; then
+    [[ -n "$problems" ]] || problems="Der Container-Status ist nicht lesbar."
+    fail "Nach dem Update gibt es Probleme:\n${problems}\nDas vorherige Image liegt, falls es ein Update gab, unter $BACKUP_IMAGE:CONTAINERNAME.\nMehr dazu: cd $COMPOSE_PATH && docker compose logs"
+fi
+
+after=$(container_info)
+changed=$(awk 'NR == FNR {old[$1] = $3; next} old[$1] != $3 {print "  " $1}' <(echo "$before") <(echo "$after"))
+if [[ -n "$changed" ]]; then
+    result="Aktualisiert:"$'\n'"$changed"
+else
+    result="Alles war bereits aktuell."
+fi
+log "$result"
+log "Alle Container laufen."
+
+# ---------- Aufräumen ----------
+# Nur mit Rückfrage: Ohne die alten Images gibt es keinen schnellen Weg zurück
+cleanup() { remove_backups; docker image prune -f; }
+
+if (( ! AUTO )); then
+    if ui --title "Aufräumen" --defaultno --yesno "${result//$'\n'/\\n}\n\nAlle Container laufen.\n\nAlte Images löschen? Danach gibt es keinen schnellen Weg zurück. Teste am besten erst kurz deine App." 18 70; then
+        run_step "Alte Images löschen" cleanup || fail "Das Aufräumen ist fehlgeschlagen."
+    fi
+    ui --title "Fertig" --msgbox "Update abgeschlossen.\n\nLog: $LOG_FILE" 9 70
+    clear
+fi
