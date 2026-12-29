@@ -1,4 +1,4 @@
-# AutoUpdater - DockerV2
+# AutoUpdater - Docker V1.0
 
 <br>
 
